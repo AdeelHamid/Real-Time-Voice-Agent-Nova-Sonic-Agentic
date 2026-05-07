@@ -441,6 +441,16 @@ function openSocket() {
           updateMetricsUI();
         }
         playPcm16(msg.audio, msg.sampleRate || 24000);
+      } else if (msg.type === "tool_call") {
+        const params = Object.keys(msg.toolInput || {}).length
+          ? " → " + JSON.stringify(msg.toolInput)
+          : "";
+        appendTranscript(`[Tool] Calling ${msg.toolName}${params}`);
+        setStatus(`Running tool: ${msg.toolName}...`);
+      } else if (msg.type === "tool_result") {
+        const icon = msg.status === "success" ? "✓" : "✗";
+        appendTranscript(`[Tool] ${icon} ${msg.toolName} (${msg.status})`);
+        setStatus("Tool complete. Generating response...");
       } else if (msg.type === "error") {
         awaitingInterruptSession = false;
         setStatus(`Error: ${msg.message}`);

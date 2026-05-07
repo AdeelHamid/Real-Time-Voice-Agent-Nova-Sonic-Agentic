@@ -17,6 +17,8 @@ const {
 } = require("@aws-sdk/client-cloudwatch-logs");
 const { PollyClient, SynthesizeSpeechCommand } = require("@aws-sdk/client-polly");
 require("dotenv").config();
+const { TOOL_DEFINITIONS } = require("./tools/definitions");
+const { executeTool } = require("./tools/supabase");
 
 const PORT = Number(process.env.PORT || 3000);
 const AWS_REGION = process.env.AWS_REGION || "us-east-1";
@@ -308,6 +310,9 @@ class NovaSonicSession {
             voiceId,
             encoding: "base64",
             audioType: "SPEECH"
+          },
+          toolConfiguration: {
+            tools: TOOL_DEFINITIONS
           }
         }
       }
@@ -437,6 +442,89 @@ class NovaSonicSession {
     }
   }
 
+  async handleToolUse({ toolUseId, toolName, content }) {
+    let toolInput = {};
+    try {
+      toolInput = typeof content === "string" ? JSON.parse(content) : (content || {});
+    } catch {
+      toolInput = {};
+    }
+
+    appLogger.enqueue("tool_use_start", {
+      sessionId: this.sessionId,
+      toolUseId,
+      toolName,
+      toolInput
+    });
+
+    this.sendToBrowser({ type: "tool_call", toolName, toolInput });
+
+    let resultObject;
+    let status = "success";
+    try {
+      const raw = await executeTool(toolName, toolInput);
+      // content must be a JSON object (not array) — wrap arrays
+      resultObject = Array.isArray(raw) ? { results: raw } : (raw || {});
+    } catch (err) {
+      status = "error";
+      resultObject = { error: err.message };
+      appLogger.enqueue("tool_use_error", {
+        sessionId: this.sessionId,
+        toolUseId,
+        toolName,
+        error: err.message
+      });
+    }
+
+    // content field must be a stringified JSON object per Nova Sonic docs
+    const contentStr = JSON.stringify(resultObject);
+    this.sendToBrowser({ type: "tool_result", toolName, status, result: contentStr });
+
+    const contentName = `toolResult_${toolUseId}`;
+    this.enqueueEvent({
+      event: {
+        contentStart: {
+          promptName: this.promptName,
+          contentName,
+          interactive: false,
+          type: "TOOL",
+          role: "TOOL",
+          toolResultInputConfiguration: {
+            toolUseId,
+            type: "TEXT",
+            textInputConfiguration: {
+              mediaType: "text/plain"
+            }
+          }
+        }
+      }
+    });
+    this.enqueueEvent({
+      event: {
+        toolResult: {
+          promptName: this.promptName,
+          contentName,
+          content: contentStr
+        }
+      }
+    });
+    this.enqueueEvent({
+      event: {
+        contentEnd: {
+          promptName: this.promptName,
+          contentName
+        }
+      }
+    });
+
+    appLogger.enqueue("tool_use_complete", {
+      sessionId: this.sessionId,
+      toolUseId,
+      toolName,
+      status
+    });
+  }
+
   async runStream() {
     this.sendToBrowser({ type: "status", message: "Connecting to Amazon Nova Sonic..." });
 
@@ -462,6 +550,9 @@ class NovaSonicSession {
     }
 
     this.sendToBrowser({ type: "status", message: "Connected. Speak now." });
+
+    // Buffer pending tool call — execute only after contentEnd with type TOOL
+    let pendingToolUse = null;
 
     try {
       for await (const streamEvent of response.body) {
@@ -491,6 +582,15 @@ class NovaSonicSession {
             type: "assistant_audio",
             audio: event.audioOutput.content
           });
+        }
+        // Buffer the toolUse data — don't execute yet
+        if (event.toolUse) {
+          pendingToolUse = event.toolUse;
+        }
+        // Execute only when TOOL contentEnd arrives (stopReason: TOOL_USE)
+        if (event.contentEnd?.type === "TOOL" && pendingToolUse) {
+          await this.handleToolUse(pendingToolUse);
+          pendingToolUse = null;
         }
         if (event.completionEnd) {
           appLogger.enqueue("completion_end", {
